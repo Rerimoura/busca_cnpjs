@@ -10,6 +10,7 @@ Uso:
 import duckdb
 import glob
 import os
+import tempfile
 import time
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -37,24 +38,57 @@ def gerar_estabelecimentos_mg(
     if not os.path.exists(empresas_path):
         raise FileNotFoundError(f"Arquivo fonte não encontrado: {empresas_path}")
 
-    # Remove partes antigas (inclusive de execuções com um num_parts diferente)
-    # para nunca deixar um arquivo obsoleto que o glob 'part*.parquet' dos apps
-    # capturaria junto com os novos.
-    padrao_antigo = os.path.join(output_dir, 'estabelecimentos_mg_part*.parquet')
-    for f in glob.glob(padrao_antigo):
-        os.remove(f)
-
     print("Regerando arquivos de estabelecimentos de MG...")
     start = time.time()
 
+    # As partes novas são escritas em arquivos .tmp e só substituem as antigas
+    # no final; se algo falhar no meio, os arquivos atuais continuam intactos.
+    tmp_paths = []
     con = duckdb.connect(database=':memory:')
     try:
+        # As bases completas da Receita não cabem em memória num join direto:
+        # deixa o DuckDB descarregar em disco (fora do OneDrive) se precisar.
+        spill_dir = os.path.join(tempfile.gettempdir(), 'duckdb_estab_mg')
+        con.execute(f"SET temp_directory = '{spill_dir}'")
+        con.execute("SET memory_limit = '12GB'")
+        con.execute("SET threads = 4")
+
+        # 1) Só os estabelecimentos de MG (~8M linhas) e só as colunas usadas.
         con.execute(f"""
+            CREATE TEMP TABLE estab_mg AS
+            SELECT
+                CAST(cnpj_basico AS BIGINT)               AS cnpj_basico,
+                CAST(cnpj_basico AS BIGINT) * 1000000
+                  + CAST(cnpj_ordem AS BIGINT) * 100
+                  + CAST(cnpj_dv    AS BIGINT)            AS CNPJ,
+                municipio,
+                tipo_de_logradouro,
+                logradouro,
+                bairro,
+                numero,
+                situacao_cadastral,
+                data_situacao_cadastral,
+                cnae_fiscal_principal,
+                cnae_fiscal_secundaria
+            FROM '{estab_path}'
+            WHERE uf = 'MG'
+        """)
+
+        # 2) Razão social só das empresas que têm estabelecimento em MG,
+        #    1 linha por cnpj_basico para o join nunca duplicar estabelecimentos.
+        con.execute(f"""
+            CREATE TEMP TABLE emp_mg AS
+            SELECT TRY_CAST(cnpj_basico AS BIGINT) AS cnpj_basico,
+                   ANY_VALUE(razao_social)         AS razao_social
+            FROM '{empresas_path}'
+            WHERE TRY_CAST(cnpj_basico AS BIGINT) IN (SELECT cnpj_basico FROM estab_mg)
+            GROUP BY 1
+        """)
+
+        con.execute("""
             CREATE TEMP TABLE mg_base AS
             SELECT
-                CAST(e.cnpj_basico AS BIGINT) * 1000000
-                  + CAST(e.cnpj_ordem AS BIGINT) * 100
-                  + CAST(e.cnpj_dv    AS BIGINT)          AS CNPJ,
+                e.CNPJ,
                 e.municipio,
                 e.tipo_de_logradouro,
                 e.logradouro,
@@ -65,12 +99,12 @@ def gerar_estabelecimentos_mg(
                 e.cnae_fiscal_principal,
                 e.cnae_fiscal_secundaria,
                 emp.razao_social
-            FROM '{estab_path}' e
-            LEFT JOIN '{empresas_path}' emp
-              ON CAST(e.cnpj_basico AS BIGINT) = TRY_CAST(emp.cnpj_basico AS BIGINT)
-            WHERE e.uf = 'MG'
-            ORDER BY CNPJ
+            FROM estab_mg e
+            LEFT JOIN emp_mg emp USING (cnpj_basico)
+            ORDER BY e.CNPJ
         """)
+        con.execute("DROP TABLE estab_mg")
+        con.execute("DROP TABLE emp_mg")
 
         total = con.execute("SELECT COUNT(*) FROM mg_base").fetchone()[0]
         if total == 0:
@@ -78,19 +112,37 @@ def gerar_estabelecimentos_mg(
 
         tamanho_parte = -(-total // num_parts)  # ceil division
 
-        output_paths = []
         row_counts = []
         for i in range(num_parts):
-            output_path = os.path.join(output_dir, f'estabelecimentos_mg_part{i + 1}.parquet')
+            tmp_path = os.path.join(output_dir, f'estabelecimentos_mg_part{i + 1}.parquet.tmp')
+            tmp_paths.append(tmp_path)
             offset = i * tamanho_parte
             con.execute(f"""
                 COPY (SELECT * FROM mg_base OFFSET {offset} LIMIT {tamanho_parte})
-                TO '{output_path}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {COMPRESSION_LEVEL})
+                TO '{tmp_path}' (FORMAT PARQUET, COMPRESSION ZSTD, COMPRESSION_LEVEL {COMPRESSION_LEVEL})
             """)
-            output_paths.append(output_path)
-            row_counts.append(con.execute(f"SELECT COUNT(*) FROM '{output_path}'").fetchone()[0])
-    finally:
+            row_counts.append(con.execute(f"SELECT COUNT(*) FROM read_parquet('{tmp_path}')").fetchone()[0])
+    except BaseException:
         con.close()
+        for p in tmp_paths:
+            if os.path.exists(p):
+                os.remove(p)
+        raise
+    con.close()
+
+    if sum(row_counts) != total:
+        raise RuntimeError(f"Contagem divergente: {sum(row_counts)} gravadas vs {total} esperadas")
+
+    # Só agora remove as partes antigas (inclusive de execuções com um num_parts
+    # diferente, que o glob 'part*.parquet' dos apps capturaria junto) e
+    # coloca as novas no lugar.
+    for f in glob.glob(os.path.join(output_dir, 'estabelecimentos_mg_part*.parquet')):
+        os.remove(f)
+    output_paths = []
+    for tmp_path in tmp_paths:
+        final_path = tmp_path[:-len('.tmp')]
+        os.replace(tmp_path, final_path)
+        output_paths.append(final_path)
 
     elapsed = time.time() - start
     sizes_mb = [os.path.getsize(p) / (1024 * 1024) for p in output_paths]
